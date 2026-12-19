@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useRef, useEffect } from "react";
 import Link from "next/link";
 import { FileUp, FileText, Copy, Wand2, Loader2, Check, Bookmark, BookmarkCheck } from "lucide-react";
 import { saveToHistory, savePost } from "@/lib/history-utils";
@@ -12,6 +12,21 @@ import { consumeGenerationCredit } from "@/app/actions/usage";
 import { GenerationLoader } from "@/components/ui/generation-loader";
 
 const MAX_ALLOWED_BYTES = 100 * 1024 * 1024; // 100 MB
+const DIRECT_SEND_BYTES = 3.5 * 1024 * 1024; // 3.5 MB
+const VERCEL_SAFE_BYTES = 3.8 * 1024 * 1024; // Stay under Vercel's 4.5 MB serverless body limit
+const ACCEPTED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/jpg", "image/webp"];
+
+function isSupportedImageFile(file: File): boolean {
+  const mime = (file.type || "").toLowerCase();
+  if (ACCEPTED_IMAGE_TYPES.includes(mime)) return true;
+  return /\.(jpe?g|png|webp)$/i.test(file.name);
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), "image/jpeg", quality);
+  });
+}
 
 /**
  * Creates an optimized high-resolution copy for AI analysis
@@ -19,23 +34,21 @@ const MAX_ALLOWED_BYTES = 100 * 1024 * 1024; // 100 MB
  * while preserving fine text, certificates, and visual clarity.
  */
 async function createOptimizedProcessingCopy(file: File): Promise<Blob | File> {
-  // If file is already small (under 4MB), send directly
-  if (file.size <= 4 * 1024 * 1024) {
+  if (file.size <= DIRECT_SEND_BYTES) {
     return file;
   }
 
   return new Promise((resolve) => {
-    // 2.5s safety timeout to never block network dispatch
-    const timer = setTimeout(() => resolve(file), 2500);
+    const timer = setTimeout(() => resolve(file), 10_000);
 
     try {
       const img = new Image();
       const url = URL.createObjectURL(file);
 
-      img.onload = () => {
+      img.onload = async () => {
         clearTimeout(timer);
         try {
-          const MAX_DIM = 2560;
+          const MAX_DIM = 2048;
           let { width, height } = img;
 
           if (width > MAX_DIM || height > MAX_DIM) {
@@ -63,18 +76,21 @@ async function createOptimizedProcessingCopy(file: File): Promise<Blob | File> {
           ctx.imageSmoothingQuality = "high";
           ctx.drawImage(img, 0, 0, width, height);
 
-          canvas.toBlob(
-            (blob) => {
-              URL.revokeObjectURL(url);
-              if (blob && blob.size > 0) {
-                resolve(blob);
-              } else {
-                resolve(file);
-              }
-            },
-            "image/jpeg",
-            0.90
-          );
+          let bestBlob: Blob | null = null;
+          for (const quality of [0.88, 0.74, 0.58]) {
+            const blob = await canvasToBlob(canvas, quality);
+            if (blob && blob.size > 0) {
+              bestBlob = blob;
+              if (blob.size <= VERCEL_SAFE_BYTES) break;
+            }
+          }
+
+          URL.revokeObjectURL(url);
+          if (bestBlob && bestBlob.size > 0 && bestBlob.size < file.size) {
+            resolve(bestBlob);
+          } else {
+            resolve(file);
+          }
         } catch {
           URL.revokeObjectURL(url);
           resolve(file);
@@ -106,12 +122,27 @@ export default function ImageToPostPage() {
   const [isSaving, setIsSaving] = useState(false);
   const [showSavedPopup, setShowSavedPopup] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const isSubmittingRef = useRef(false);
   const { verifyCredits } = useCreditCheck();
   const { deductCredit } = useUsage();
+
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+
+    if (!isSupportedImageFile(file)) {
+      setErrorMessage("Unsupported image format. Please upload a PNG, JPG, or WebP image.");
+      setImage(null);
+      setPreviewUrl(null);
+      e.target.value = "";
+      return;
+    }
 
     if (file.size > MAX_ALLOWED_BYTES) {
       setErrorMessage("Image size must be 100 MB or less.");
@@ -127,23 +158,39 @@ export default function ImageToPostPage() {
   };
 
   const handleGenerate = async () => {
-    if (!image) return;
+    if (!image || isSubmittingRef.current || isGenerating) return;
+
+    if (!isSupportedImageFile(image)) {
+      setErrorMessage("Unsupported image format. Please upload a PNG, JPG, or WebP image.");
+      return;
+    }
 
     if (image.size > MAX_ALLOWED_BYTES) {
       setErrorMessage("Image size must be 100 MB or less.");
       return;
     }
 
+    isSubmittingRef.current = true;
     const hasCredits = await verifyCredits();
-    if (!hasCredits) return;
+    if (!hasCredits) {
+      isSubmittingRef.current = false;
+      return;
+    }
 
     setIsGenerating(true);
     setSaved(false);
     setGeneratedPost("");
     setErrorMessage(null);
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 65_000);
+
     try {
       const processingBlob = await createOptimizedProcessingCopy(image);
+      if (processingBlob.size > 4.3 * 1024 * 1024) {
+        throw new Error("Image could not be compressed under the server upload limit. Please try a smaller image.");
+      }
+
       const formData = new FormData();
       formData.append("image", processingBlob, image.name);
       if (context) {
@@ -153,6 +200,7 @@ export default function ImageToPostPage() {
       const response = await fetch('/api/image-to-post', {
         method: 'POST',
         body: formData,
+        signal: controller.signal,
       });
 
       let data: any = null;
@@ -163,23 +211,35 @@ export default function ImageToPostPage() {
       }
 
       if (!response.ok) {
-        const errorMsg =
-          data?.error ||
-          (response.status === 413
-            ? "Image size must be 100 MB or less."
-            : response.status === 504
-            ? "Request timed out. Please try again."
-            : "AI service is currently busy. Please try again in a few moments.");
-        throw new Error(errorMsg);
+        const statusFallback = (() => {
+          switch (response.status) {
+            case 400:
+              return "Invalid image or request. Please check your image and try again.";
+            case 401:
+            case 403:
+              return "AI service authentication failed. Please check the API configuration.";
+            case 413:
+              return "Image is too large for the server to process. Please try a smaller image.";
+            case 429:
+              return "AI rate limit reached. Please wait a few moments and try again.";
+            case 504:
+              return "Request timed out while analyzing the image. Please try again.";
+            case 502:
+            case 503:
+              return "AI service is temporarily unavailable. Please try again in a few moments.";
+            default:
+              return "Unable to generate post right now. Please try again.";
+          }
+        })();
+        throw new Error(data?.error || statusFallback);
       }
 
-      const postContent = data?.post || "";
-      if (!postContent) {
+      const postContent = typeof data?.post === "string" ? data.post : "";
+      if (!postContent.trim()) {
         throw new Error(data?.error || "We couldn't generate a post from this image. Please try again.");
       }
 
       setGeneratedPost(postContent);
-      setIsGenerating(false);
 
       // Run database operations asynchronously without blocking the UI
       Promise.all([
@@ -188,12 +248,18 @@ export default function ImageToPostPage() {
       ]);
     } catch (error: any) {
       console.error(error);
-      const rawMsg = error.message || "";
-      const friendlyMsg = rawMsg.toLowerCase().includes("failed to fetch") || rawMsg.toLowerCase().includes("fetch failed")
-        ? "Network connection issue or request timed out. Please try again."
-        : rawMsg || "We couldn't process the AI response. Please regenerate.";
+      const rawMsg = error?.message || "";
+      const friendlyMsg =
+        error?.name === "AbortError"
+          ? "Request timed out while analyzing the image. Please try again."
+          : rawMsg.toLowerCase().includes("failed to fetch") || rawMsg.toLowerCase().includes("fetch failed")
+          ? "Network connection issue. Please check your connection and try again."
+          : rawMsg || "Unable to generate post right now. Please try again.";
       setErrorMessage(friendlyMsg);
+    } finally {
+      clearTimeout(timeoutId);
       setIsGenerating(false);
+      isSubmittingRef.current = false;
     }
   };
 

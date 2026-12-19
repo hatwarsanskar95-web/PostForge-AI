@@ -1,13 +1,51 @@
 import { NextResponse } from 'next/server';
-import { generateAIContent } from '@/lib/ai/client';
+import { AIServiceError, generateAIContent } from '@/lib/ai/client';
 import { BASE_FORMATTING_RULES, ANTI_HALLUCINATION, LENGTH_RULES } from '@/lib/ai/prompts';
 import sharp from 'sharp';
 
+export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-export const maxDuration = 120;
+export const maxDuration = 60;
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 const MAX_IMAGE_BYTES = 100 * 1024 * 1024; // 100 MB
+
+function normalizeMimeType(rawMime: string, fileName: string): string {
+  const lower = (rawMime || '').toLowerCase().trim();
+  if (lower === 'image/jpg') return 'image/jpeg';
+  if (lower === 'image/jpeg' || lower === 'image/png' || lower === 'image/webp') {
+    return lower;
+  }
+  const extMatch = (fileName || '').toLowerCase().match(/\.(jpe?g|png|webp)$/);
+  if (extMatch) {
+    return extMatch[1] === 'png'
+      ? 'image/png'
+      : extMatch[1] === 'webp'
+      ? 'image/webp'
+      : 'image/jpeg';
+  }
+  return lower;
+}
+
+function detectImageMimeType(buf: Buffer): 'image/png' | 'image/jpeg' | 'image/webp' | null {
+  if (buf.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
 
 export async function POST(req: Request) {
   console.log('\n[IMAGE-TO-POST] ===== NEW REQUEST =====');
@@ -15,7 +53,7 @@ export async function POST(req: Request) {
   try {
     const formData = await req.formData();
     const file = formData.get('image') as File | null;
-    const context = (formData.get('context') as string) || 'Not provided';
+    const context = ((formData.get('context') as string) || '').trim() || 'Not provided';
     
     console.log(`[IMAGE-TO-POST] Step 1 - File: ${file ? `name=${file.name}, size=${file.size}, type=${file.type}` : 'NULL'}`);
 
@@ -34,10 +72,10 @@ export async function POST(req: Request) {
       );
     }
 
-    const mimeType = (file.type || 'image/jpeg').toLowerCase();
-    const validMimeTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
+    const mimeType = normalizeMimeType(file.type, file.name);
+    const validMimeTypes = ['image/png', 'image/jpeg', 'image/webp'];
 
-    if (!validMimeTypes.includes(mimeType) && !file.name.match(/\.(jpe?g|png|webp)$/i)) {
+    if (!validMimeTypes.includes(mimeType)) {
       console.log(`[IMAGE-TO-POST] Step 2 FAIL - Invalid MIME: ${mimeType}`);
       return NextResponse.json(
         { success: false, error: 'Unsupported image format. Please upload a JPG, JPEG, PNG, or WEBP image.' },
@@ -49,9 +87,18 @@ export async function POST(req: Request) {
     const arrayBuffer = await file.arrayBuffer();
     const inputBuffer = Buffer.from(arrayBuffer);
 
+    const detectedMime = detectImageMimeType(inputBuffer);
+    if (!detectedMime) {
+      console.log('[IMAGE-TO-POST] Step 2 FAIL - Invalid image signature');
+      return NextResponse.json(
+        { success: false, error: 'Invalid or corrupted image file. Please upload a valid JPG, PNG, or WEBP image.' },
+        { status: 400, headers: JSON_HEADERS }
+      );
+    }
+
     // Optimize processing copy using Sharp to ensure sharp text/details and optimal AI payload
     let optimizedBuffer: Buffer;
-    let finalMimeType = 'image/jpeg';
+    let finalMimeType: string = detectedMime;
 
     try {
       const imagePipeline = sharp(inputBuffer);
@@ -68,7 +115,7 @@ export async function POST(req: Request) {
       }
 
       if (metadata.format === 'png') {
-        optimizedBuffer = await imagePipeline.png({ quality: 90, compressionLevel: 8 }).toBuffer();
+        optimizedBuffer = await imagePipeline.png({ compressionLevel: 8 }).toBuffer();
         finalMimeType = 'image/png';
       } else if (metadata.format === 'webp') {
         optimizedBuffer = await imagePipeline.webp({ quality: 90 }).toBuffer();
@@ -82,7 +129,7 @@ export async function POST(req: Request) {
     } catch (sharpErr: any) {
       console.warn(`[IMAGE-TO-POST] Sharp optimization warning: ${sharpErr.message}. Using fallback buffer.`);
       optimizedBuffer = inputBuffer;
-      finalMimeType = mimeType;
+      finalMimeType = detectedMime;
     }
 
     const base64Image = `data:${finalMimeType};base64,${optimizedBuffer.toString('base64')}`;
@@ -121,10 +168,11 @@ Additional context from the user: ${context}`;
       generatedPost = await generateAIContent('image-to-post', userPrompt, systemInstruction, base64Image);
       console.log(`[IMAGE-TO-POST] Step 5 - AI responded. Length: ${generatedPost?.length ?? 0}`);
     } catch (aiError: any) {
-      console.error(`[IMAGE-TO-POST] Step 5 FAIL - AI threw error: "${aiError.message}"`);
+      const status = aiError instanceof AIServiceError ? aiError.statusCode : 502;
+      console.error(`[IMAGE-TO-POST] Step 5 FAIL (${status}) - AI threw error: "${aiError.message}"`);
       return NextResponse.json(
-        { success: false, error: aiError.message || "We couldn't process the AI response. Please regenerate." },
-        { status: 500, headers: JSON_HEADERS }
+        { success: false, error: aiError.message || "Unable to process the AI response. Please try again." },
+        { status, headers: JSON_HEADERS }
       );
     }
 
@@ -132,7 +180,7 @@ Additional context from the user: ${context}`;
       console.error(`[IMAGE-TO-POST] Step 6 FAIL - Empty response`);
       return NextResponse.json(
         { success: false, error: "We couldn't generate a post from this image. Please try again." },
-        { status: 500, headers: JSON_HEADERS }
+        { status: 502, headers: JSON_HEADERS }
       );
     }
 
@@ -142,9 +190,9 @@ Additional context from the user: ${context}`;
       { status: 200, headers: JSON_HEADERS }
     );
   } catch (error: any) {
-    console.error('[IMAGE-TO-POST] UNCAUGHT ERROR:', error.message);
+    console.error('[IMAGE-TO-POST] UNCAUGHT ERROR:', error?.message || error);
     return NextResponse.json(
-      { success: false, error: error.message || "We couldn't process the AI response. Please regenerate." },
+      { success: false, error: 'An unexpected server error occurred while processing your image. Please try again.' },
       { status: 500, headers: JSON_HEADERS }
     );
   }
